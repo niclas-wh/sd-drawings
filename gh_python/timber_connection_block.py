@@ -2,12 +2,19 @@
 """Rhino/Grasshopper Script Mode (Python 3 or GhPython), XY detail.
 
 Inputs (Item Access, No Type Hint): angle_1, angle_2, h_1, h_2, end_1,
-end_2, n, m. Use List Access (No Type Hint) for dist_1 and dist_2, each
-from a separate Panel. Optional Item input: bake (Boolean Toggle, default False).
+end_2, n, m. Use List Access (No Type Hint) for min_dist_1, min_dist_2,
+choice_dist_1 and choice_dist_2, each from a separate Panel. Choice inputs
+are optional and accept up to three exact distances per beam (e.g. a1 40).
+Invalid choices fall back to automatic spacing with a warning; util describes
+the displayed grid. The update input is ignored.
+Optional Item input: bake (Boolean Toggle, default False).
+Optional Item input: show (Boolean Toggle; False hides this block's drawing, True restores it).
+Optional Item input: unit (Boolean Toggle, default True; show mm on dimensions).
 Optional Item inputs (No Type Hint):
 fill (Boolean Toggle, default True; timber only),
 printdisplay (Boolean Toggle; Rhino 8 model print preview, unchanged if unwired),
 outline_c, dashed_c, connection_c, dimension_c, infill_c, cfill_c (Swatches),
+infill_t, cfill_t (0–100% fill transparency; default 0, 100 omits the fill),
 outline_w, dashed_w, connection_w, dimension_w (0–20 sliders; 0–2 mm print width),
 textsize (0–10), length (0–1000 mm), diameter (fastener circle diameter in mm),
 offset_x, offset_y (signed world XY translation in mm, default 0),
@@ -15,9 +22,11 @@ dimdist_1 (mm from dimension line to center of low overflow labels),
 dimdist_2 (mm from dimension line to center of high overflow labels),
 dimdist_3 (mm between detail and overall dimension lines).
 Rhino colors, print weights, solid fills and linetypes are applied with bake=True.
-Outputs: a (all preview curves), timber, fasteners, dashed_curves, dimensions,
+Outputs: geo (all preview curves), util (minimum / actual spacing per beam),
+out (standard Grasshopper script output for warnings and errors),
+timber, fasteners, dashed_curves, dimensions,
 labels (text outlines), notes (messages), baked (Rhino object IDs).
-Use either a or the individual geometry outputs downstream, not both.
+Use either geo or the individual geometry outputs downstream, not both.
 
 All lengths are input in mm, even when the Rhino model uses other units.
 This is a schematic detail; it checks the entered spacings, not capacity,
@@ -71,22 +80,26 @@ def end_mode(value, name):
     return mode
 
 
-def distances(value, name):
+def distances(value, name, optional=False):
     value = unwrap(value)
     if isinstance(value, (list, tuple)) or hasattr(value, "GetEnumerator"):
-        value = "\n".join(str(unwrap(item)) for item in value)
-    rows = str(value).strip().splitlines()
+        value = "\n".join(str(unwrap(item)) for item in value if unwrap(item) is not None)
+    rows = [] if value is None else str(value).strip().splitlines()
     result = {}
     for row in rows:
         if not row.strip():
             continue
-        match = re.match(r"^\s*a_?([1-4])(?:\s*[:=]\s*|\s+)(\S+)\s*$", row, re.I)
+        match = re.match(r"^\s*a_?([1-4])\s*[:=]?\s*(\S+)\s*$", row, re.I)
         if not match:
             raise ValueError("{}: eine Angabe je Zeile, z. B. a1 40.".format(name))
         key = int(match.group(1))
         if key in result:
             raise ValueError("{}: a{} ist doppelt.".format(name, key))
         result[key] = number(match.group(2), "{}.a{}".format(name, key))
+    if optional:
+        if len(result) > 3 or any(value <= 0 for value in result.values()):
+            raise ValueError(name + ": maximal drei positive Wunschabstaende angeben.")
+        return result
     if len(result) != 4 or min(result.values()) <= 0:
         raise ValueError("{}: a1 bis a4 jeweils einmal und > 0 angeben.".format(name))
     return tuple(result[i] for i in range(1, 5))
@@ -108,7 +121,7 @@ def sub(a, b):
     return a[0] - b[0], a[1] - b[1]
 
 
-def unit(v):
+def unit_vector(v):
     length = math.hypot(*v)
     return v[0] / length, v[1] / length
 
@@ -137,6 +150,78 @@ def axis_grid(width, count, own, other, sine, cut):
     return values, required
 
 
+class ChoiceError(ValueError):
+    pass
+
+
+def chosen_grid(width, count, own, other, sine, cut, own_choice, other_choice, name):
+    if not (2 in own_choice or 4 in own_choice or 1 in other_choice or 3 in other_choice):
+        return axis_grid(width, count, own, other, sine, cut)
+    pitch = own_choice.get(2)
+    if 1 in other_choice:
+        pitch = other_choice[1] * sine
+    side = own_choice.get(4)
+    end = other_choice.get(3)
+    side_min = own[3] if side is None else side
+    end_min = other[2] * sine if cut else 0
+    step_min = max(own[1], other[0] * sine)
+    margins = [side_min, side_min]
+    fixed = [side is not None, side is not None]
+    if cut:
+        i = 0 if cut < 0 else 1
+        margins[i] = max(side_min, end_min) if end is None else end * sine
+        fixed[i] = end is not None
+    if (pitch is not None and (count == 1 or pitch + EPS < step_min)
+            or min(margins) + EPS < side_min):
+        raise ChoiceError(name + ": Wunschabstand nicht anwendbar oder unter einem gekoppelten Mindestabstand.")
+    step = step_min if pitch is None else pitch
+    required = sum(margins) + (count - 1) * step
+    spare = width - required
+    free = [i for i in (0, 1) if not fixed[i]]
+    if spare < -EPS or (spare > EPS and not free and (pitch is not None or count == 1)):
+        raise ChoiceError(name + ": exakte Wunschabstaende passen nicht zur Balkenhoehe.")
+    if pitch is None and count > 1:
+        step += spare / (count - 1)
+    elif free:
+        for i in free:
+            margins[i] += spare / len(free)
+    start = -width / 2 + margins[0]
+    return [start + i * step for i in range(count)], required
+
+
+def spacing_utilization(ts, ss, widths, cuts, sine, minimums):
+    def measured(across, along, width, other_width, cut):
+        sides = (width / 2 + across[0], width / 2 - across[-1])
+        ends = (other_width / 2 + along[0], other_width / 2 - along[-1])
+        return ((along[1] - along[0]) / sine if len(along) > 1 else None,
+                across[1] - across[0] if len(across) > 1 else None,
+                ends[0 if cut < 0 else 1] / sine if cut else None, min(sides))
+
+    h1, h2 = widths
+    actual = (measured(ts, ss, h1, h2, cuts[0]), measured(ss, ts, h2, h1, cuts[1]))
+    lines = []
+    for beam, (limits, values) in enumerate(zip(minimums, actual), 1):
+        lines.append("Holz {}".format(beam))
+        for k, (limit, value) in enumerate(zip(limits, values), 1):
+            ratio = ("{:.2f}".format(limit / value).replace(".", ",")
+                     if value is not None and value > 0 else "n. a.")
+            lines.append("a{}: {}".format(k, ratio))
+    return "\n".join(lines)
+
+
+def validate_choices(choices, minimums, modes):
+    for i, j in ((1, 2), (2, 1)):
+        if i in choices[0] and j in choices[1]:
+            raise ValueError("Konflikt: Holz 1 a{} und Holz 2 a{} bestimmen denselben Rasterabstand."
+                             .format(i, j))
+    for beam, (choice, limits, mode) in enumerate(zip(choices, minimums, modes), 1):
+        if 3 in choice and mode == "through":
+            raise ValueError("Holz {}: a3 ist ohne Hirnholzende nicht anwendbar.".format(beam))
+        for k, value in sorted(choice.items()):
+            if value + EPS < limits[k - 1]:
+                raise ValueError("Holz {} a{}: Wunschabstand unterschreitet Mindestabstand.".format(beam, k))
+
+
 def frame(angle):
     angle = math.radians(angle)
     u = math.cos(angle), math.sin(angle)
@@ -159,17 +244,17 @@ def beam_limits(across, half_other, slope, mode, extension):
             stations[1] + (0 if mode == "left" else extension))
 
 
-def mm(value):
-    if 0 < value < 0.1:
-        return "< 0,1 mm"
-    return ("{:.1f}".format(value).rstrip("0").rstrip(".").replace(".", ",")
-            + " mm")
+def mm(value, show_unit=True):
+    text = ("< 0,1" if 0 < value < 0.1 else
+            "{:.1f}".format(value).rstrip("0").rstrip(".").replace(".", ","))
+    return text + (" mm" if show_unit else "")
 
 
 class Detail(object):
     def __init__(self, scale, size, textsize, offset=(0.0, 0.0)):
         self.scale = scale
         self.offset = offset
+        self.show_unit = True
         self.symbol_size = max(3.0, min(10.0, size * 0.042))
         self.text_height = self.symbol_size if textsize is None else max(0.1, textsize * 2)
         self.show_text = textsize != 0
@@ -223,8 +308,8 @@ class Detail(object):
         if len(pts) < 2:
             return
         height = self.text_height if self.show_text else self.symbol_size
-        axis = unit(sub(pts[-1], pts[0]))
-        tick = unit(shift(axis, outward, 1))
+        axis = unit_vector(sub(pts[-1], pts[0]))
+        tick = unit_vector(shift(axis, outward, 1))
         marks = [shift(p, outward, offset) for p in pts]
         self.line("dimensions", marks[0], marks[-1])
         for p, mark in zip(pts, marks):
@@ -241,7 +326,7 @@ class Detail(object):
         placed = []
         for a, b in zip(marks, marks[1:]):
             length = math.hypot(*sub(b, a))
-            label = mm(length)
+            label = mm(length, self.show_unit)
             mid = shift(a, axis, length / 2)
             half_w = (0.37 * len(label) + 0.2) * height
             too_wide = length + EPS < 2 * half_w
@@ -262,17 +347,23 @@ class Detail(object):
 
 
 def draw(angles, heights, modes, counts, minimums, scale, length=None, textsize=None,
-         dimdist_1=None, dimdist_2=None, dimdist_3=None, diameter=None, offset=(0.0, 0.0)):
+         dimdist_1=None, dimdist_2=None, dimdist_3=None, diameter=None, offset=(0.0, 0.0),
+         choices=None, show_unit=True):
     (u1, v1), (u2, v2) = [frame(a) for a in angles]
     h1, h2 = heights
     w1, w2 = h1 / 2, h2 / 2
     n, m = counts
     ext = 1.15 * max(heights) if length is None else length
     detail = Detail(scale, min(heights), textsize, offset)
+    detail.show_unit = show_unit
     gap = 2 * max(detail.text_height, detail.symbol_size * 0.5)
     notes = []
+    detail.util = 'Keine Ausnutzung: kein eindeutiges Kreuzungsraster.'
+    choices = ({}, {}) if choices is None else choices
     slope1, slope2 = dot(v2, u1), dot(v1, u2)
     sine = abs(slope1)
+    if any(choices) and sine < 1e-4:
+        raise ChoiceError('Wunschabstaende erfordern ein eindeutiges Kreuzungsraster.')
     outlines = []
     dims = []
     cross = crossing(v1, v2) if sine >= 1e-4 else None
@@ -301,8 +392,13 @@ def draw(angles, heights, modes, counts, minimums, scale, length=None, textsize=
     if not notes:
         cross = crossing(v1, v2)
         d1, d2 = minimums
-        ts, req1 = axis_grid(h1, m, d1, d2, sine, cut_side(modes[1], slope2))
-        ss, req2 = axis_grid(h2, n, d2, d1, sine, cut_side(modes[0], slope1))
+        cut1, cut2 = cut_side(modes[0], slope1), cut_side(modes[1], slope2)
+        c1, c2 = choices
+        ts, req1 = chosen_grid(h1, m, d1, d2, sine, cut2, c1, c2, "Quer zu Holz 1")
+        ss, req2 = chosen_grid(h2, n, d2, d1, sine, cut1, c2, c1, "Quer zu Holz 2")
+        if any(choices) and (req1 > h1 + EPS or req2 > h2 + EPS):
+            raise ChoiceError("Das Raster mit Wunschabstaenden passt nicht in beide Balken.")
+        detail.util = spacing_utilization(ts, ss, heights, (cut1, cut2), sine, minimums)
         for i, height, required in ((1, h1, req1), (2, h2, req2)):
             if required - height > EPS:
                 notes.append("Balken {}: fuer alle Mindestabstaende sind {} Hoehe noetig (vorhanden: {})."
@@ -392,11 +488,36 @@ def solid_hatch_index(doc):
     return index
 
 
-def sync(doc, detail, owner, signature, styles):
+def owned_objects(doc, owner):
+    settings = Rhino.DocObjects.ObjectEnumeratorSettings()
+    settings.NormalObjects = True
+    settings.HiddenObjects = True
+    settings.LockedObjects = True
+    return [obj for obj in doc.Objects.GetObjectList(settings)
+            if obj.Attributes.GetUserString(OWNER) == owner]
+
+
+def set_drawing_visibility(doc, owner, visible):
+    change = doc.Objects.Show if visible else doc.Objects.Hide
+    changed = failed = 0
+    hidden = Rhino.DocObjects.ObjectMode.Hidden
+    for obj in owned_objects(doc, owner):
+        if (obj.Attributes.Mode == hidden) == visible:
+            if change(obj.Id, True):
+                changed += 1
+            else:
+                failed += 1
+    if changed:
+        doc.Views.Redraw()
+    if failed:
+        return "show: Sichtbarkeit konnte fuer {} Rhino-Objekt(e) nicht geaendert werden.".format(failed)
+    return None
+
+
+def sync(doc, detail, owner, signature, styles, fill_alpha):
     payload = {key: detail.texts.get(key, curves) for key, curves in detail.curves.items()}
-    payload.update(detail.fills)
-    old = [obj for obj in doc.Objects.GetObjectList(Rhino.DocObjects.ObjectType.AnyObject)
-           if obj.Attributes.GetUserString(OWNER) == owner]
+    payload.update((key, shapes) for key, shapes in detail.fills.items() if fill_alpha[key] > 0)
+    old = owned_objects(doc, owner)
     if (len(old) == sum(len(shapes) for shapes in payload.values()) and
             all(obj.Attributes.GetUserString(STAMP) == signature for obj in old)):
         return [obj.Id for obj in old]
@@ -408,7 +529,7 @@ def sync(doc, detail, owner, signature, styles):
     removed = []
     try:
         parent = doc.Layers[layer_index(doc, ROOT, ROOT)]
-        solid_index = solid_hatch_index(doc) if any(detail.fills.values()) else None
+        solid_index = solid_hatch_index(doc) if any(payload.get(key) for key in detail.fills) else None
         for key, shapes in payload.items():
             if not shapes:
                 continue
@@ -417,7 +538,7 @@ def sync(doc, detail, owner, signature, styles):
             attr = Rhino.DocObjects.ObjectAttributes()
             attr.LayerIndex = index
             attr.ColorSource = Rhino.DocObjects.ObjectColorSource.ColorFromObject
-            attr.ObjectColor = Color.FromArgb(*rgb)
+            attr.ObjectColor = Color.FromArgb(fill_alpha.get(key, 255), *rgb)
             attr.PlotColorSource = Rhino.DocObjects.ObjectPlotColorSource.PlotColorFromObject
             attr.PlotColor = attr.ObjectColor
             attr.DisplayOrder = {"infill": -2, "dashed": -1, "cfill": 1,
@@ -487,6 +608,17 @@ def slider(value, name, upper):
     return val
 
 
+def fill_opacities(inputs):
+    alphas = {}
+    for key in ("infill", "cfill"):
+        port = key + "_t"
+        value = inputs.get(port)
+        transparency = 0.0 if unwrap(value) is None else slider(value, port, 100)
+        alphas[key] = (0 if transparency == 100 else
+                       max(1, int(255 * (1.0 - transparency / 100.0) + 0.5)))
+    return alphas
+
+
 def drawing_styles(inputs):
     styles = dict(LAYERS)
     for port, key in (("outline", "timber"), ("dashed", "dashed"),
@@ -527,11 +659,36 @@ def apply_printdisplay(doc, value):
 
 
 def run(inputs, component):
+    doc = Rhino.RhinoDoc.ActiveDoc
+    show_input = unwrap(inputs.get("show"))
+    visibility_note = None
+    if show_input is not None:
+        state = str(show_input).strip().lower()
+        if state not in ("true", "false"):
+            raise ValueError("show: Boolean Toggle (True/False) erwartet.")
+        visible = state == "true"
+        if doc is not None:
+            visibility_note = set_drawing_visibility(doc, str(component.InstanceGuid), visible)
+        if not visible:
+            return {key: [] for key in LAYERS}, ([visibility_note] if visibility_note else []), [], ""
+
+    required = ("angle_1", "angle_2", "h_1", "h_2", "end_1", "end_2", "n", "m", "min_dist_1", "min_dist_2")
+    missing = [name for name in required if inputs.get(name) is None]
+    if missing:
+        raise ValueError("Fehlende Eingaben: " + ", ".join(missing))
     angles = tuple(number(inputs[k], k) for k in ("angle_1", "angle_2"))
     heights = tuple(number(inputs[k], k) for k in ("h_1", "h_2"))
     modes = tuple(end_mode(inputs[k], k) for k in ("end_1", "end_2"))
     counts = tuple(number(inputs[k], k) for k in ("n", "m"))
-    minimums = tuple(distances(inputs[k], k) for k in ("dist_1", "dist_2"))
+    minimums = tuple(distances(inputs[k], k) for k in ("min_dist_1", "min_dist_2"))
+    choice_warning = None
+    try:
+        choices = tuple(distances(inputs.get(k), k, optional=True)
+                        for k in ('choice_dist_1', 'choice_dist_2'))
+        validate_choices(choices, minimums, modes)
+    except ValueError as exc:
+        choices = ({}, {})
+        choice_warning = str(exc)
     if any(abs(x) > 90 for x in angles):
         raise ValueError("angle_1 und angle_2 muessen zwischen -90 und 90 Grad liegen.")
     if min(heights) <= EPS:
@@ -540,11 +697,11 @@ def run(inputs, component):
             sum(counts) > 120 or counts[0] * counts[1] > 2500):
         raise ValueError("n und m: positive ganze Zahlen, n+m <= 120 und n*m <= 2500.")
     counts = tuple(int(x) for x in counts)
-    doc = Rhino.RhinoDoc.ActiveDoc
     unit_system = doc.ModelUnitSystem if doc is not None else Rhino.UnitSystem.Millimeters
     # UnitScale also returns 1.0 for unitless documents, without an enum lookup.
     scale = Rhino.RhinoMath.UnitScale(Rhino.UnitSystem.Millimeters, unit_system)
     styles = drawing_styles(inputs)
+    fill_alpha = fill_opacities(inputs)
     wood_fill = wood_fill_enabled(inputs.get("fill"))
     length = None if inputs.get("length") is None else slider(inputs["length"], "length", 1000)
     textsize = None if inputs.get("textsize") is None else slider(inputs["textsize"], "textsize", 10)
@@ -557,8 +714,18 @@ def run(inputs, component):
         raise ValueError("diameter: positiver Durchmesser in mm erwartet.")
     offset = tuple(0.0 if unwrap(inputs.get(key)) is None else number(inputs[key], key)
                    for key in ("offset_x", "offset_y"))
-    detail, notes = draw(angles, heights, modes, counts, minimums, scale, length, textsize,
-                         *(dim_dists + (diameter, offset)))
+    unit_input = unwrap(inputs.get("unit"))
+    unit_state = "true" if unit_input is None else str(unit_input).strip().lower()
+    if unit_state not in ("true", "false"):
+        raise ValueError("unit: Boolean Toggle (True/False) erwartet.")
+    show_unit = unit_state == "true"
+    draw_args = (angles, heights, modes, counts, minimums, scale, length, textsize) + dim_dists
+    try:
+        detail, notes = draw(*(draw_args + (diameter, offset, choices, show_unit)))
+    except ChoiceError as exc:
+        choice_warning = str(exc)
+        choices = ({}, {})
+        detail, notes = draw(*(draw_args + (diameter, offset, choices, show_unit)))
     if not wood_fill:
         detail.fills["infill"] = []
     ids = []
@@ -569,34 +736,39 @@ def run(inputs, component):
         elif doc is None:
             notes.append("Kein aktives Rhino-Dokument zum Backen.")
         else:
-            signature = hashlib.sha256(repr((6, angles, heights, modes, counts, minimums,
+            signature = hashlib.sha256(repr((8, show_unit, angles, heights, modes, counts, minimums,
+                                             sorted(fill_alpha.items()),
                                              scale, length, textsize, dim_dists, diameter, wood_fill,
-                                             sorted(styles.items()), offset))
+                                             sorted(styles.items()), offset, tuple(sorted(c.items()) for c in choices)))
                                        .encode("ascii")).hexdigest()
             try:
-                ids = sync(doc, detail, str(component.InstanceGuid), signature, styles)
+                ids = sync(doc, detail, str(component.InstanceGuid), signature, styles, fill_alpha)
             except RuntimeError as exc:
                 notes.append(str(exc))
     printdisplay_note = apply_printdisplay(doc, inputs.get("printdisplay"))
     if printdisplay_note:
         notes.append(printdisplay_note)
-    return detail.curves, notes, ids
+    if visibility_note:
+        notes.append(visibility_note)
+    if choice_warning:
+        notes.insert(0, choice_warning + " Wunschabstaende ignoriert; Raster automatisch berechnet.")
+    return detail.curves, notes, ids, detail.util
 
 
 if "ghenv" in globals():
-    a, timber, fasteners, dashed_curves, dimensions, labels, notes, baked = ([] for _ in range(8))
-    names = ("angle_1", "angle_2", "h_1", "h_2", "end_1", "end_2", "n", "m", "dist_1", "dist_2")
+    geo, timber, fasteners, dashed_curves, dimensions, labels, notes, baked = ([] for _ in range(8))
+    util = ''
     component = ghenv.Component
     try:
         inputs = dict(globals())
-        if any(inputs.get(name) is None for name in names):
-            raise ValueError("Fehlende Eingaben: " + ", ".join(name for name in names if inputs.get(name) is None))
-        groups, notes, baked = run(inputs, component)
+        groups, notes, baked, util = run(inputs, component)
         timber, fasteners, dashed_curves, dimensions = (groups[k] for k in ("timber", "fasteners", "dashed", "dimensions"))
         labels = groups["labels"] + groups["warning"]
-        a = timber + fasteners + dashed_curves + dimensions + labels
+        geo = timber + fasteners + dashed_curves + dimensions + labels
         for note in notes:
+            print("Warnung: " + note)
             component.AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, note)
     except (ValueError, RuntimeError) as exc:
         notes = [str(exc)]
+        print("Fehler: " + notes[0])
         component.AddRuntimeMessage(GH_RuntimeMessageLevel.Error, notes[0])
