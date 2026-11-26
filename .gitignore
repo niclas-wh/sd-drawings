@@ -1,0 +1,3 @@
+# Ordner mit führendem Punkt oder Unterstrich überall ignorieren
+.*/
+_*/
